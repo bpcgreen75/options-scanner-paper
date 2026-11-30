@@ -52,6 +52,10 @@ def now_et():
     return datetime.now(ET)
 
 
+class EntryBudgetError(QuoteError):
+    """The contract's premium or estimated total exceeds what can be spent."""
+
+
 class TradierLive:
     """Read and preview by default. The transport has its own submission gate."""
 
@@ -213,7 +217,7 @@ class SupervisedOrders:
         return sum(number(row["quantity"], "position quantity") for row in positions(self.api, self.account)
                    if row["symbol"] == contract)
 
-    def _check_order(self, intent):
+    def _check_order(self, intent, *, deadline=None):
         now = self.clock()
         session = self.api.session(now.date())
         market = self.api.request("markets/clock")["clock"]["state"]
@@ -226,6 +230,8 @@ class SupervisedOrders:
             if now.date() != intent.day or not ENTRY_START <= now.time() < ENTRY_END:
                 raise QuoteError("The current NVDA entry window is closed.")
             cutoff = min(cutoff, datetime.combine(now.date(), ENTRY_END, ET))
+        if deadline is not None:
+            cutoff = min(cutoff, deadline)
         if self._held(intent.contract) != (0 if entering else 1):
             raise QuoteError("Tradier's quantity for this contract does not match the proposed order.")
         current_orders = orders(self.api, self.account)
@@ -242,18 +248,22 @@ class SupervisedOrders:
                 raise QuoteError("Tradier did not report enough available settled cash.")
             budget = min(intent.cap, available - unsettled)
             if intent.limit * 100 > budget:
-                raise QuoteError("The option premium exceeds the approved cap or available settled cash.")
+                raise EntryBudgetError("The option premium exceeds the approved cap or available settled cash.")
+        if self.clock() >= cutoff:
+            raise QuoteError("The order review expired before Tradier preview.")
         preview = self.api.preview(self.account, intent.fields())
         if preview.get("status") != "ok" or preview.get("result") is not True:
             raise QuoteError("Tradier declined the order preview.")
         cost = None
         if entering:
             cost = positive(preview.get("cost"), "all-in preview cost")
-            if not intent.limit * 100 <= cost <= budget:
+            if cost < intent.limit * 100:
                 raise QuoteError("The all-in preview cost is inconsistent or exceeds the permitted amount.")
+            if cost > budget:
+                raise EntryBudgetError("The all-in preview cost exceeds the permitted amount.")
         return cost, cutoff
 
-    def prepare_entry(self, contract, limit, cap):
+    def prepare_entry(self, contract, limit, cap, *, deadline=None):
         now = self.clock()
         match = LONG_CONTRACT.fullmatch(contract)
         if not match:
@@ -266,7 +276,7 @@ class SupervisedOrders:
             raise QuoteError("The NVDA contract must be two to fourteen days from expiration.")
         intent = Intent(self.account, now.date(), contract, "buy_to_open", positive(limit, "limit price"),
                         positive(cap, "all-in cap"), f"nvdalive{now:%Y%m%d}entry")
-        return self._prepare(intent)
+        return self._prepare(intent, deadline=deadline)
 
     def prepare_exit(self, limit):
         state = self.journal.latest()
@@ -277,8 +287,8 @@ class SupervisedOrders:
                         positive(limit, "limit price"), None, f"nvdalive{now:%Y%m%d}exit{token_hex(4)}")
         return self._prepare(intent)
 
-    def _prepare(self, intent):
-        cost, cutoff = self._check_order(intent)
+    def _prepare(self, intent, *, deadline=None):
+        cost, cutoff = self._check_order(intent, deadline=deadline)
         now = self.clock()
         if now >= cutoff:
             raise QuoteError("The order window closed during the preview.")
@@ -294,7 +304,7 @@ class SupervisedOrders:
         intent = proposal.intent
         if intent.account != self.account:
             raise QuoteError("The confirmation is for a different account.")
-        cost, cutoff = self._check_order(intent)
+        cost, cutoff = self._check_order(intent, deadline=proposal.expires)
         if cost != proposal.estimated_cost:
             raise QuoteError("The total estimate changed. Request a new preview and confirm it.")
         self.journal.reserve(intent, self.clock, min(proposal.expires, cutoff))

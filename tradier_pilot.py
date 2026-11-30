@@ -127,9 +127,10 @@ def emit(**result):
 class CandleCache:
     """Keep completed windows on Render's disk and refresh short recent slices."""
 
-    def __init__(self, api, db, session):
+    def __init__(self, api, db, session, *, feed_delay=DELAY):
         self.api, self.db = api, db
         self.opened, self.closed = session
+        self.feed_delay = feed_delay
         self.history = None
         self.recent = None
         self.db.execute("""CREATE TABLE IF NOT EXISTS candle_windows (
@@ -174,7 +175,7 @@ class CandleCache:
 
     def evaluate(self, now):
         day = self.opened.date()
-        cutoff = min(now - DELAY, self.closed, datetime.combine(day, ENTRY_END, ET))
+        cutoff = min(now - self.feed_delay, self.closed, datetime.combine(day, ENTRY_END, ET))
         cutoff = cutoff.replace(second=0, microsecond=0)
         if cutoff <= self.opened:
             return [], [], [], 0
